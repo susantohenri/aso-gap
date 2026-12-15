@@ -7,14 +7,16 @@ Cara kerjanya:
 1. Mengambil *search suggestions* organik langsung dari kolom pencarian Play Store web via Playwright menggunakan teknik ekspansi alfabet (`seed`, `seed a`, `seed b`, ... `seed z`).
 2. Menangkap variasi kata kunci alami pengguna (termasuk permutasi kata / inversi kata seperti *"zombie fortnite 4"* dari query *"fortnite"*).
 3. Memeriksa hasil pencarian Play Store via `google-play-scraper` dan melakukan **analisis relevansi pintar**: memisahkan kompetitor nyata dari aplikasi *filler* algoritma Play Store (seperti Uber/Teams/Paramount+ yang sering disodorkan Google saat hasil asli sedikit).
-4. Menyimpan daftar kata kunci, jumlah total hasil, jumlah kompetitor relevan, serta daftar seluruh nama aplikasi relevan ke file CSV otomatis per-*seed*.
+4. Menyimpan semua hasil ke **satu file CSV per eksekusi**, diurutkan dari keyword dengan jumlah hasil paling sedikit.
 
 ## Fitur Utama
 
 - **Relevance & True Competition Filter**: Membedakan antara aplikasi yang benar-benar relevan (berdasarkan Title, App ID, dan Snippet) dengan aplikasi *filler* algoritma Play Store.
 - **Daftar Seluruh Kompetitor Relevan**: Semua aplikasi relevan dicatat lengkap (Judul & Package ID) di kolom CSV.
-- **Penamaan File Otomatis Per-Seed**: Output file otomatis dinamai sesuai *seed* (misal: `hasil_photo_editor_semua.csv`), sehingga tidak akan bertabrakan antar pencarian tanpa perlu hapus file manual.
-- **Otomatis Fresh Start & Fitur `--resume`**: Setiap kali menjalankan kata kunci baru, script otomatis mulai bersih (*fresh*). Jika proses terhenti di tengah jalan, cukup tambahkan argumen `--resume` untuk melanjutkan tanpa mengulang.
+- **Satu File CSV per Eksekusi**: Semua hasil ada di satu file, terurut dari jumlah hasil relevan paling sedikit (lalu total hasil paling sedikit). Nama file otomatis mengikuti *seed* (`hasil_<seed>.csv`) atau nama file keyword (`hasil_<namafile>.csv`).
+- **Mode Banyak Keyword (`--file`)**: Jalankan banyak keyword sekaligus dari file teks (satu keyword per baris). Semua hasilnya masuk ke satu CSV yang sama.
+- **Otomatis Fresh Start & Fitur `--resume`**: Setiap kali menjalankan kata kunci baru, script otomatis mulai bersih (*fresh*). Jika proses terhenti di tengah jalan, cukup tambahkan argumen `--resume` untuk melanjutkan tanpa mengulang pengumpulan suggestion (memakai cache) dan tanpa mengulang pemeriksaan keyword yang sudah tersimpan.
+- **Penyimpanan Bertahap**: Hasil pemeriksaan ditulis ke CSV segera setelah setiap keyword selesai, dan cache suggestion disimpan setelah setiap seed selesai. Penulisan memakai file sementara lalu diganti secara atomik, jadi file tidak setengah tertulis saat proses berhenti mendadak.
 - **Real Play Store Suggestions**: Saran diambil langsung dari antarmuka Play Store web via Playwright secara dinamis.
 - **Target Global & Regional**: Default ke pasar global Play Store (`en-us`), dan mudah diarahkan ke negara/bahasa lain via argumen `--hl` dan `--gl`.
 - **Mode Tes Cepat (`--test`)**: Memverifikasi alur Playwright, scraper, dan filter relevansi dalam hitungan detik untuk 1 query.
@@ -74,21 +76,52 @@ python scrape.py "editor foto" --hl id --gl id
 # Contoh dengan kata tambahan
 python scrape.py "fitness tracker" --extra "app"
 
+# Banyak keyword sekaligus dari file teks
+python scrape.py --file sample_keywords.txt
+
+# Banyak keyword untuk pasar Indonesia
+python scrape.py --file sample_keywords.txt --hl id --gl id
+
 # Melanjutkan scraping sebelumnya yang sempat terhenti
 python scrape.py "photo editor" --resume
+
+# Melanjutkan batch dari file teks
+python scrape.py --file sample_keywords.txt --resume
 ```
+
+### Mode Banyak Keyword dari File Teks (`--file`)
+
+Isi file teks dengan satu keyword per baris. Baris kosong dan baris berawalan `#` diabaikan. Contoh sudah tersedia di [`sample_keywords.txt`](sample_keywords.txt):
+
+```text
+# Contoh file keyword untuk ASO-GAP
+photo editor
+fitness tracker
+budget planner
+```
+
+Jalankan dengan:
+
+```powershell
+python scrape.py --file sample_keywords.txt
+```
+
+- Setiap keyword di file diperlakukan seperti *seed*, jadi tetap memakai ekspansi alfabet (27 query per keyword).
+- Semua hasil dari semua keyword masuk ke **satu CSV** bernama `hasil_<namafile>.csv` (contoh: `hasil_sample_keywords.csv`).
+- Kolom `seed` menandai keyword mana yang menghasilkan baris tersebut.
+- Opsi `--file` tidak bisa dipakai bersamaan dengan keyword langsung. Jika perlu nama file lain, pakai `--prefix`.
 
 ### Opsi CLI
 
 | Argumen / Opsi | Keterangan | Default | Contoh |
 |---|---|---|---|
-| `seed` *(wajib)* | Kata kunci utama / niche yang dicari | - | `"photo editor"` |
-| `--extra` | Kata tambahan pada query | `""` | `--extra "app"` |
+| `seed` *(wajib jika tanpa `--file`)* | Kata kunci utama / niche yang dicari | - | `"photo editor"` |
+| `--file` | File teks berisi banyak keyword (satu per baris) | - | `--file sample_keywords.txt` |
+| `--extra` | Kata tambahan pada query (berlaku untuk semua seed) | `""` | `--extra "app"` |
 | `--hl` | Bahasa Play Store (*Host Language*, ISO 639-1) | `"en"` | `--hl id` |
 | `--gl` | Negara katalog Play Store (*Geolocation*, ISO 3166-1) | `"us"` | `--gl id` |
-| `--max-few` | Batas maksimal hasil relevan untuk file `sedikit` | `3` | `--max-few 5` |
-| `--resume` | Lanjutkan proses dari file CSV yang sudah ada | `False` | `--resume` |
-| `--prefix` | Prefix kustom nama file output CSV | `hasil_<seed>` | `--prefix "riset_game"` |
+| `--resume` | Lanjutkan dari CSV **dan** cache suggestion yang sudah ada | `False` | `--resume` |
+| `--prefix` | Nama file CSV kustom | `hasil_<seed>` / `hasil_<namafile>` | `--prefix "riset_game.csv"` |
 | `--headful` | Tampilkan jendela browser saat scraping | `False` (headless) | `--headful` |
 | `--test` | Tes cepat 1 query tanpa scraping 27 query | `False` | `--test` |
 
@@ -167,6 +200,35 @@ Pasar dengan unduhan & impresi sangat masif, tetapi eCPM relatif rendah (estimas
 | Nigeria | `ng` | English | `en` | `python scrape.py "keyword" --hl en --gl ng` |
 | Bangladesh | `bd` | Bengali | `bn` | `python scrape.py "keyword" --hl bn --gl bd` |
 
+### Melanjutkan Proses yang Terhenti (`--resume`)
+
+Proses bisa berhenti karena koneksi, Ctrl+C, atau komputer dimatikan. Tambahkan `--resume` untuk melanjutkan:
+
+```powershell
+python scrape.py "photo editor" --resume
+python scrape.py --file sample_keywords.txt --resume
+```
+
+Yang dilewati saat `--resume`:
+
+- **Pengumpulan suggestion** untuk seed yang sudah selesai. Hasilnya dibaca dari cache, jadi browser Playwright tidak dibuka untuk seed itu.
+- **Pemeriksaan keyword** yang pasangan `(seed, keyword)`-nya sudah ada di CSV.
+
+Yang tetap dikerjakan:
+
+- Seed yang pengumpulan suggestion-nya belum selesai (atau menghasilkan 0 suggestion) dikumpulkan ulang.
+- Keyword yang belum ada di CSV tetap diperiksa, lalu CSV langsung ditulis ulang (terurut) setelah keyword itu selesai.
+- Hasil CSV lama, hasil baru, dan suggestion dari cache digabung tanpa menggandakan pasangan `(seed, keyword)`.
+
+Cache hanya dipakai jika konfigurasinya sama. Konfigurasi yang membedakan cache: `--hl`, `--gl`, `--extra`, jenis sumber seed (seed langsung atau `--file` beserta path file-nya), dan nama seed itu sendiri. Cache dengan konfigurasi berbeda diabaikan dengan pesan peringatan, tidak dipakai diam-diam.
+
+Tanpa `--resume`, script selalu mulai bersih: CSV lama ditimpa dan cache lama tidak dipakai. Hanya file CSV serta cache milik konfigurasi itu yang disentuh. Script memberi tahu saat cache lama akan diganti.
+
+Menekan Ctrl+C tidak menampilkan traceback. Script menyimpan hasil yang sudah ada, lalu menampilkan ringkasan progres dan perintah lanjutan yang sudah memuat `--resume`.
+
+> [!TIP]
+> Jika proses terhenti di tengah pengumpulan suggestion, jangan jalankan ulang tanpa `--resume`. Run baru akan mengganti cache setelah seed pertama selesai. Pakai `--resume` agar seed yang sudah selesai tidak diambil ulang.
+
 ## Tes Cepat (`--test`)
 
 Untuk mengecek apakah koneksi Playwright, scraper, dan analisis relevansi berfungsi normal:
@@ -187,25 +249,52 @@ Tes berhasil! Alur Playwright dan analisis relevansi bekerja normal.
 
 ## Output CSV
 
-File CSV dibuat otomatis dengan format nama `hasil_<seed>_*.csv`.
+Setiap eksekusi menghasilkan **satu file CSV saja**, berisi semua hasil yang diperiksa.
 
-Setiap file CSV memiliki 4 kolom:
-1. `keyword`: Kata kunci saran Play Store.
-2. `total_hasil`: Jumlah total aplikasi yang dimuat Play Store (termasuk rekomendasi filler).
-3. `hasil_relevan`: Jumlah aplikasi yang benar-benar relevan dengan query.
-4. `daftar_app_relevan`: Daftar lengkap semua judul dan Package ID aplikasi relevan (dipisahkan tanda `|`).
+- Mode keyword tunggal: `hasil_<seed>.csv` (contoh: `hasil_photo_editor.csv`).
+- Mode `--file`: `hasil_<namafile>.csv` (contoh: `hasil_sample_keywords.csv`).
+- Nama lain bisa dipakai dengan `--prefix`.
 
-| File | Kriteria Penyaringan |
-|---|---|
-| `hasil_<seed>_semua.csv` | Semua kata kunci yang berhasil diperiksa. |
-| `hasil_<seed>_nol.csv` | Kata kunci dengan **`hasil_relevan == 0`** (potensi gap tanpa kompetitor relevan sama sekali). |
-| `hasil_<seed>_sedikit.csv` | Kata kunci dengan **`hasil_relevan <= max-few`** (default $\le 3$, potensi kompetisi rendah). |
+Isi CSV sudah **terurut dari yang paling sedikit**: `hasil_relevan` paling kecil lebih dulu, lalu `total_hasil` paling kecil, lalu nama keyword (A-Z). Keyword yang gagal diperiksa diletakkan di akhir.
+
+File CSV ditulis ulang secara atomik setiap kali satu keyword selesai diperiksa. Isinya selalu seluruh hasil yang sudah ada (lama + baru), dengan header dan urutan yang sama. Jadi jika proses berhenti, hasil yang sudah selesai tetap ada di file.
+
+Setiap file CSV memiliki 5 kolom:
+1. `seed`: Keyword sumber (berguna saat memakai `--file`).
+2. `keyword`: Kata kunci saran Play Store.
+3. `total_hasil`: Jumlah total aplikasi yang dimuat Play Store (termasuk rekomendasi filler).
+4. `hasil_relevan`: Jumlah aplikasi yang benar-benar relevan dengan query.
+5. `daftar_app_relevan`: Daftar lengkap semua judul dan Package ID aplikasi relevan (dipisahkan tanda `|`).
+
+Baris dengan `hasil_relevan = 0` adalah potensi gap tanpa kompetitor relevan sama sekali.
+
+CSV format lama yang hanya punya 4 kolom (tanpa kolom `seed`) masih bisa dibaca saat `--resume`. Baris seperti itu dianggap memiliki `seed = keyword`, lalu ikut ditulis ulang dengan 5 kolom.
+
+### Cache Suggestion
+
+Cache suggestion disimpan di folder `.aso_cache/` pada direktori kerja (folder yang sama dengan file CSV). Nama filenya memuat konfigurasi dan sidik jari konfigurasi, contoh:
+
+```text
+.aso_cache/suggestions_en_us_seed_1a2b3c4d5e6f7a8b.json
+```
+
+Isi file adalah JSON dengan `version`, `config` (`hl`, `gl`, `extra`, sumber seed), dan `seeds` (daftar suggestion per seed). Cache disimpan setelah setiap seed selesai dikumpulkan, jadi seed yang sudah selesai tidak hilang saat proses berhenti.
+
+File cache yang hilang, kosong, rusak, atau dibuat dengan konfigurasi/versi lain diabaikan dengan pesan peringatan. Hasilnya: tahap suggestion dijalankan ulang, dan proses tetap berjalan. Folder `.aso_cache/` sudah masuk `.gitignore`.
 
 ## Tips Riset ASO
 
 - **Waspada Angka 30**: Google Play sering menampilkan 30 hasil meskipun query sangat sepi, karena mengisi slot dengan aplikasi populer (Uber, Paramount+, Teams, dsb). Selalu jadikan kolom `hasil_relevan` sebagai acuan kompetisi sebenarnya.
 - **Perhatikan Variasi Natural**: Autocomplete Play Store sering memunculkan variasi query inversi (seperti `"zombie fortnite 4"` dari input `"fortnite z"`). Ini menandakan query tersebut memiliki riwayat pencarian nyata dari user.
 - **Jeda Otomatis**: Script sudah dilengkapi jeda acak alami (1.5–3.5 detik) antar query untuk menjaga kestabilan dan meminimalisir pembatasan dari Play Store.
+
+## Tes
+
+Tes alur resume memakai `unittest` bawaan Python (tanpa dependency baru). Jalankan:
+
+```powershell
+python -m unittest discover -s tests -v
+```
 
 ## Lisensi & Disclaimer
 

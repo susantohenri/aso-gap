@@ -8,6 +8,7 @@ __pycache__/
 
 # Hasil scraping
 hasil_*.csv
+.aso_cache/
 
 
 # OS / editor

@@ -1,10 +1,14 @@
 import argparse
 import csv
+import hashlib
+import io
+import json
 import os
 import random
 import re
 import string
 import sys
+import tempfile
 import time
 from typing import Dict, List, Set, Tuple
 
@@ -24,7 +28,10 @@ MIN_DELAY = 1.5  # Jeda minimal antar query Playwright (detik)
 MAX_DELAY = 3.5  # Jeda maksimal antar query Playwright (detik)
 MAX_RETRIES = 2  # Batas percobaan ulang jika dropdown gagal muncul
 
-CSV_HEADER = ["keyword", "total_hasil", "hasil_relevan", "daftar_app_relevan"]
+CSV_HEADER = ["seed", "keyword", "total_hasil", "hasil_relevan", "daftar_app_relevan"]
+
+CACHE_VERSION = 1  # Versi format file cache suggestion
+CACHE_DIR = ".aso_cache"  # Folder cache suggestion (relatif ke direktori kerja)
 
 STOP_WORDS = {
     # English
@@ -163,39 +170,43 @@ def collect_playstore_suggestions(queries: List[str], hl: str = "en", gl: str = 
         )
         page = context.new_page()
 
-        target_url = f"https://play.google.com/store/apps?hl={hl}" + (f"&gl={gl}" if gl else "")
-        print(f"      Navigasi ke {target_url} (target: {locale_str})...")
-        page.goto(target_url, wait_until="networkidle", timeout=30000)
+        try:
+            target_url = f"https://play.google.com/store/apps?hl={hl}" + (f"&gl={gl}" if gl else "")
+            print(f"      Navigasi ke {target_url} (target: {locale_str})...")
+            page.goto(target_url, wait_until="networkidle", timeout=30000)
 
-        # Temukan tombol pencarian dan input
-        search_btn = page.query_selector('button:has-text("search"), button[aria-label*="Search" i], button[aria-label*="Telusuri" i], button[aria-label*="Cari" i], [aria-label*="search" i]')
-        if search_btn and search_btn.is_visible():
-            search_btn.click()
-            page.wait_for_timeout(500)
+            # Temukan tombol pencarian dan input
+            search_btn = page.query_selector('button:has-text("search"), button[aria-label*="Search" i], button[aria-label*="Telusuri" i], button[aria-label*="Cari" i], [aria-label*="search" i]')
+            if search_btn and search_btn.is_visible():
+                search_btn.click()
+                page.wait_for_timeout(500)
 
-        input_locator = page.locator('input[type="text"]').first
-        input_locator.wait_for(state="visible", timeout=10000)
+            input_locator = page.locator('input[type="text"]').first
+            input_locator.wait_for(state="visible", timeout=10000)
 
-        total_queries = len(queries)
-        print(f"      Menjalankan {total_queries} query ekspansi alfabet...")
+            total_queries = len(queries)
+            print(f"      Menjalankan {total_queries} query ekspansi alfabet...")
 
-        for idx, q in enumerate(queries, 1):
-            suggs = fetch_query_suggestions(page, input_locator, q)
-            new_count = 0
-            for s in suggs:
-                if s not in seen:
-                    seen.add(s)
-                    all_suggestions.append(s)
-                    new_count += 1
+            for idx, q in enumerate(queries, 1):
+                suggs = fetch_query_suggestions(page, input_locator, q)
+                new_count = 0
+                for s in suggs:
+                    if s not in seen:
+                        seen.add(s)
+                        all_suggestions.append(s)
+                        new_count += 1
 
-            print(f"  [{idx}/{total_queries}] Query: '{q}' -> {len(suggs)} saran (+{new_count} baru)")
+                print(f"  [{idx}/{total_queries}] Query: '{q}' -> {len(suggs)} saran (+{new_count} baru)")
 
-            # Jeda acak antar query
-            if idx < total_queries:
-                delay = random.uniform(MIN_DELAY, MAX_DELAY)
-                time.sleep(delay)
-
-        browser.close()
+                # Jeda acak antar query
+                if idx < total_queries:
+                    delay = random.uniform(MIN_DELAY, MAX_DELAY)
+                    time.sleep(delay)
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
 
     print(f"[1/2] Pengumpulan suggestion selesai. Total keyword unik: {len(all_suggestions)}\n")
     return all_suggestions
@@ -236,57 +247,187 @@ def check_keyword_competition(keyword: str, hl: str = "en", gl: str = "us", max_
     return -1, -1, []
 
 
-def get_csv_filenames(seed: str, extra: str = "", prefix: str = "") -> Dict[str, str]:
-    """Menghasilkan nama file CSV otomatis per seed agar tidak bertabrakan."""
+def get_csv_filename(seeds: List[Tuple[str, str]], prefix: str = "", source_file: str = "") -> str:
+    """Menghasilkan satu nama file CSV untuk satu eksekusi."""
     if prefix:
-        base_prefix = prefix
+        base = prefix
+    elif source_file:
+        stem = os.path.splitext(os.path.basename(source_file))[0]
+        slug = re.sub(r"[^a-zA-Z0-9]+", "_", stem.lower()).strip("_")
+        base = f"hasil_{slug}" if slug else "hasil_batch"
     else:
+        seed, extra = seeds[0]
         full_seed = f"{seed}_{extra}".strip("_") if extra else seed.strip()
         slug = re.sub(r"[^a-zA-Z0-9]+", "_", full_seed.lower()).strip("_")
-        base_prefix = f"hasil_{slug}" if slug else "hasil"
+        base = f"hasil_{slug}" if slug else "hasil"
 
-    return {
-        "all": f"{base_prefix}_semua.csv",
-        "zero": f"{base_prefix}_nol.csv",
-        "few": f"{base_prefix}_sedikit.csv",
-    }
+    if not base.lower().endswith(".csv"):
+        base += ".csv"
+    return base
 
 
-def load_existing_results(filename: str) -> Dict[str, Tuple[int, int, str]]:
-    """Membaca file CSV untuk mendukung resume jika sebelumnya terhenti."""
-    results = {}
-    if os.path.exists(filename):
+def read_seeds_from_file(path: str) -> List[str]:
+    """Membaca daftar seed dari file teks (satu keyword per baris, '#' untuk komentar)."""
+    seeds: List[str] = []
+    with open(path, mode="r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line not in seeds:
+                seeds.append(line)
+    return seeds
+
+
+def to_int(value, default: int = -1) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def sort_results(rows: List[List]) -> List[List]:
+    """Urutkan baris dari hasil yang paling sedikit (relevan, lalu total hasil)."""
+    def key(row: List):
+        rel = to_int(row[3])
+        tot = to_int(row[2])
+        rel = rel if rel >= 0 else 10 ** 9
+        tot = tot if tot >= 0 else 10 ** 9
+        return (rel, tot, str(row[1]).lower())
+
+    return sorted(rows, key=key)
+
+
+def atomic_write_text(path: str, text: str):
+    """Tulis teks ke file sementara di folder yang sama, lalu ganti target secara atomik."""
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
         try:
-            with open(filename, mode="r", encoding="utf-8", newline="") as f:
-                reader = csv.reader(f)
-                header = next(reader, None)
-                for row in reader:
-                    if row and len(row) >= 3:
-                        kw = row[0].strip()
-                        try:
-                            tot = int(row[1].strip())
-                        except ValueError:
-                            tot = -1
-                        try:
-                            rel = int(row[2].strip())
-                        except ValueError:
-                            rel = -1
-                        apps = row[3].strip() if len(row) >= 4 else ""
-                        results[kw] = (tot, rel, apps)
-        except Exception as e:
-            print(f"[Warning] Gagal membaca existing CSV: {e}")
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def load_existing_results(filename: str) -> Dict[Tuple[str, str], List]:
+    """Membaca file CSV untuk mendukung resume jika sebelumnya terhenti."""
+    results: Dict[Tuple[str, str], List] = {}
+    if not os.path.exists(filename):
+        return results
+    try:
+        with open(filename, mode="r", encoding="utf-8", newline="") as f:
+            reader = csv.reader(f)
+            next(reader, None)
+            skipped = 0
+            for row in reader:
+                if row and len(row) >= 5 and row[0].strip() and row[1].strip():
+                    results[(row[0].strip(), row[1].strip())] = row[:5]
+                elif row and len(row) == 4 and row[0].strip():
+                    # Format lama (tanpa kolom seed): anggap seed = keyword
+                    results[(row[0].strip(), row[0].strip())] = [row[0].strip()] + row[:4]
+                elif any(cell.strip() for cell in row):
+                    skipped += 1
+            if skipped:
+                print(f"[Warning] {skipped} baris CSV tidak valid di {filename} dilewati.")
+    except Exception as e:
+        print(f"[Warning] Gagal membaca existing CSV: {e}")
     return results
 
 
-def append_csv(filename: str, row: List, header: List[str] = CSV_HEADER):
-    """Menambahkan satu baris ke file CSV dan langsung flush ke disk."""
-    file_exists = os.path.exists(filename)
-    with open(filename, mode="a", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f)
-        if not file_exists or os.path.getsize(filename) == 0:
-            writer.writerow(header)
-        writer.writerow(row)
-        f.flush()
+def write_csv(filename: str, rows: List[List], header: List[str] = CSV_HEADER):
+    """Menulis ulang satu file CSV berisi seluruh hasil (sudah terurut), secara atomik."""
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer)
+    writer.writerow(header)
+    writer.writerows(rows)
+    atomic_write_text(filename, buffer.getvalue())
+
+
+def get_cache_config(hl: str, gl: str, extra: str, source_file: str = "") -> dict:
+    """Konfigurasi yang memengaruhi hasil suggestion; dipakai sebagai pembeda cache."""
+    if source_file:
+        source = {"type": "file", "path": os.path.abspath(source_file)}
+    else:
+        source = {"type": "seed"}
+    return {"hl": hl, "gl": gl, "extra": extra, "source": source}
+
+
+def get_suggestion_cache_path(hl: str, gl: str, extra: str, source_file: str = "") -> str:
+    """Nama file cache suggestion yang unik untuk satu konfigurasi."""
+    config = get_cache_config(hl, gl, extra, source_file)
+    payload = json.dumps(config, sort_keys=True, ensure_ascii=False)
+    digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+    source_slug = "file" if source_file else "seed"
+    slug = re.sub(r"[^a-zA-Z0-9]+", "_", f"{hl}_{gl}_{extra}".lower()).strip("_")
+    parts = ["suggestions", slug, source_slug, digest]
+    return os.path.join(CACHE_DIR, "_".join(p for p in parts if p) + ".json")
+
+
+def load_suggestion_cache(path: str, config: dict) -> Dict[str, List[str]]:
+    """Memuat cache suggestion per seed. File hilang/kosong/rusak/tidak cocok diabaikan aman."""
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, mode="r", encoding="utf-8") as f:
+            raw = f.read().strip()
+    except OSError as e:
+        print(f"[Warning] Cache suggestion tidak bisa dibaca ({path}): {e}. Cache diabaikan.")
+        return {}
+
+    if not raw:
+        print(f"[Warning] Cache suggestion kosong ({path}). Cache diabaikan.")
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        print(f"[Warning] Cache suggestion rusak ({path}): {e}. Cache diabaikan.")
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get("seeds"), dict):
+        print(f"[Warning] Struktur cache suggestion tidak dikenal ({path}). Cache diabaikan.")
+        return {}
+    if data.get("version") != CACHE_VERSION:
+        print(
+            f"[Warning] Versi cache suggestion tidak cocok (versi file: {data.get('version')}, "
+            f"dibutuhkan: {CACHE_VERSION}). Cache diabaikan."
+        )
+        return {}
+    if data.get("config") != config:
+        print("[Warning] Cache suggestion dibuat dengan konfigurasi berbeda. Cache diabaikan.")
+        return {}
+
+    cached: Dict[str, List[str]] = {}
+    for seed, suggestions in data["seeds"].items():
+        if not isinstance(seed, str) or not isinstance(suggestions, list):
+            continue
+        clean: List[str] = []
+        for s in suggestions:
+            if isinstance(s, str) and s and s not in clean:
+                clean.append(s)
+        cached[seed] = clean
+    return cached
+
+
+def save_suggestion_cache(path: str, config: dict, seeds_map: Dict[str, List[str]]) -> bool:
+    """Simpan cache suggestion secara atomik (dipanggil setelah satu seed selesai)."""
+    data = {
+        "version": CACHE_VERSION,
+        "config": config,
+        "seeds": {seed: list(suggs) for seed, suggs in seeds_map.items()},
+    }
+    try:
+        atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True))
+        return True
+    except OSError as e:
+        print(f"[Warning] Gagal menyimpan cache suggestion ke {path}: {e}")
+        return False
 
 
 def run_test_mode(seed: str, hl: str, gl: str, headless: bool):
@@ -329,6 +470,7 @@ def parse_arguments():
   python scrape.py "photo editor"
   python scrape.py "editor foto" --hl id --gl id
   python scrape.py "fitness tracker" --extra "app"
+  python scrape.py --file sample_keywords.txt
   python scrape.py "photo editor" --resume
   python scrape.py "photo editor" --test
 """
@@ -338,6 +480,11 @@ def parse_arguments():
         nargs="?",
         default="",
         help="Keyword utama / niche yang dicari (contoh: 'photo editor')."
+    )
+    parser.add_argument(
+        "--file",
+        default="",
+        help="File teks berisi banyak keyword (satu per baris). Tidak bisa dipakai bersama seed langsung."
     )
     parser.add_argument(
         "--extra",
@@ -355,20 +502,14 @@ def parse_arguments():
         help="Wilayah/Negara katalog Play Store (Geolocation). Default: 'us'."
     )
     parser.add_argument(
-        "--max-few",
-        type=int,
-        default=3,
-        help="Batas maksimal hasil relevan untuk masuk hasil_<seed>_sedikit.csv. Default: 3."
-    )
-    parser.add_argument(
         "--prefix",
         default="",
-        help="Prefix kustom untuk nama file CSV hasil (Default: hasil_<seed>)."
+        help="Nama file CSV kustom (Default: hasil_<seed>.csv atau hasil_<namafile>.csv)."
     )
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Lanjutkan proses scraping dari file CSV yang sudah ada tanpa menimpanya."
+        help="Lanjutkan proses scraping dari CSV dan cache suggestion yang sudah ada tanpa menimpanya."
     )
     parser.add_argument(
         "--headful",
@@ -386,98 +527,193 @@ def parse_arguments():
 def main():
     args = parse_arguments()
 
-    # Validasi Seed Keyword
     seed = args.seed.strip() if args.seed else ""
-    if not seed:
-        print("\n[Error] Seed keyword tidak boleh kosong!\n")
-        print("Penggunaan:")
-        print('  python scrape.py "NAMA_KEYWORD" [opsi]\n')
-        print("Contoh:")
-        print('  python scrape.py "photo editor"')
-        print('  python scrape.py "editor foto" --hl id --gl id')
-        print('  python scrape.py "photo editor" --test')
-        print('\nKetik "python scrape.py --help" untuk melihat seluruh opsi.')
-        sys.exit(1)
+
+    # Tentukan daftar seed: dari argumen langsung ATAU dari file teks
+    if args.file:
+        if seed:
+            print("\n[Error] Pilih salah satu: keyword langsung ATAU --file, jangan keduanya.\n")
+            sys.exit(1)
+        if not os.path.exists(args.file):
+            print(f"\n[Error] File keyword tidak ditemukan: {args.file}\n")
+            sys.exit(1)
+        seed_list = read_seeds_from_file(args.file)
+        if not seed_list:
+            print(f"\n[Error] Tidak ada keyword valid di file: {args.file}\n")
+            sys.exit(1)
+        work_items = [(s, args.extra) for s in seed_list]
+    else:
+        if not seed:
+            print("\n[Error] Seed keyword tidak boleh kosong!\n")
+            print("Penggunaan:")
+            print('  python scrape.py "NAMA_KEYWORD" [opsi]')
+            print('  python scrape.py --file sample_keywords.txt [opsi]\n')
+            print("Contoh:")
+            print('  python scrape.py "photo editor"')
+            print('  python scrape.py "editor foto" --hl id --gl id')
+            print('  python scrape.py --file sample_keywords.txt')
+            print('  python scrape.py "photo editor" --test')
+            print('\nKetik "python scrape.py --help" untuk melihat seluruh opsi.')
+            sys.exit(1)
+        work_items = [(seed, args.extra)]
 
     headless = not args.headful
 
-    # Jika mode --test dipilih
+    # Jika mode --test dipilih (hanya keyword pertama)
     if args.test:
-        run_test_mode(seed, hl=args.hl, gl=args.gl, headless=headless)
+        run_test_mode(work_items[0][0], hl=args.hl, gl=args.gl, headless=headless)
         return
 
-    csv_files = get_csv_filenames(seed, args.extra, args.prefix)
+    csv_file = get_csv_filename(work_items, args.prefix, args.file)
 
     print("=" * 60)
     print("ASO-GAP: Play Store Keyword Gap & Relevance Hunter")
-    print(f"Seed: '{seed}' | Extra: '{args.extra}' | Target: {args.hl}-{args.gl} | Headless: {headless}")
-    print(f"Output: {csv_files['all']}, {csv_files['few']}, {csv_files['zero']}")
+    if args.file:
+        print(f"Mode: file '{args.file}' ({len(work_items)} keyword)")
+    else:
+        print(f"Seed: '{seed}' | Extra: '{args.extra}'")
+    print(f"Target: {args.hl}-{args.gl} | Headless: {headless}")
+    print(f"Output: {csv_file} (1 file, diurutkan dari hasil paling sedikit)")
+    print(f"Cache suggestion: {get_suggestion_cache_path(args.hl, args.gl, args.extra, args.file)}")
     print("=" * 60)
 
-    # 1. Kumpulkan suggestion via Playwright
-    queries = get_queries(seed, args.extra)
-    suggestions = collect_playstore_suggestions(queries, hl=args.hl, gl=args.gl, headless=headless)
+    # Konfigurasi cache suggestion (mempengaruhi hasil: hl, gl, extra, sumber seed)
+    cache_config = get_cache_config(args.hl, args.gl, args.extra, args.file)
+    cache_file = get_suggestion_cache_path(args.hl, args.gl, args.extra, args.file)
 
-    # 2. Cek resume state vs fresh start
-    existing = {}
-    if args.resume and os.path.exists(csv_files["all"]):
-        existing = load_existing_results(csv_files["all"])
-        print(f"[Resume] Ditemukan {len(existing)} keyword yang sudah diperiksa di {csv_files['all']}.")
-    else:
-        # Jika bukan resume, inisialisasi file baru bersih (timpa jika file dengan nama sama sudah ada)
-        for key in ["all", "zero", "few"]:
-            path = csv_files[key]
-            with open(path, mode="w", encoding="utf-8", newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(CSV_HEADER)
-        if os.path.exists(csv_files["all"]) and not args.resume:
-            print(f"[Fresh Start] Memulai pencarian baru (output bersih di {csv_files['all']}).")
-
-    print(f"[2/2] Memeriksa jumlah & relevansi hasil di Play Store untuk {len(suggestions)} keyword...")
-
-    total_checked = 0
-    total_zero = 0
-    total_few = 0
-
-    for idx, kw in enumerate(suggestions, 1):
-        if kw in existing:
-            tot, rel, apps = existing[kw]
-            print(f"  [{idx}/{len(suggestions)}] '{kw}' -> {rel} relevan / {tot} total (dari resume)")
+    # 1. Siapkan state resume / fresh start sebelum tahap Playwright
+    existing: Dict[Tuple[str, str], List] = {}
+    cached_seeds: Dict[str, List[str]] = {}
+    if args.resume:
+        if os.path.exists(csv_file):
+            existing = load_existing_results(csv_file)
+            if existing:
+                print(f"[Resume] Ditemukan {len(existing)} keyword yang sudah diperiksa di {csv_file}.")
+            else:
+                print(f"[Resume] File {csv_file} ada tetapi tidak berisi hasil valid. Mulai dari kosong.")
         else:
+            print(f"[Resume] File {csv_file} belum ada. Mulai dari kosong.")
+
+        cached_seeds = load_suggestion_cache(cache_file, cache_config)
+        if cached_seeds:
+            print(
+                f"[Resume] Cache suggestion dipakai: {len(cached_seeds)} seed "
+                f"({cache_file})."
+            )
+        else:
+            print(f"[Resume] Tidak ada cache suggestion yang cocok ({cache_file}).")
+    else:
+        if os.path.exists(csv_file):
+            print(f"[Fresh Start] Memulai pencarian baru (output bersih di {csv_file}).")
+        if os.path.exists(cache_file):
+            print(
+                f"[Fresh Start] Cache suggestion lama tidak dipakai dan akan diganti "
+                f"setelah seed pertama selesai ({cache_file}).\n"
+                f"              Gunakan --resume untuk melanjutkan progres run sebelumnya."
+            )
+
+    # 2. Kumpulkan suggestion via Playwright untuk setiap seed (pakai cache bila ada)
+    all_suggestions: List[Tuple[str, str]] = []  # (seed, keyword)
+    seen: Set[Tuple[str, str]] = set()
+    seeds_for_cache: Dict[str, List[str]] = dict(cached_seeds)
+    total_checked = 0
+
+    try:
+        print(f"[1/2] Mengumpulkan saran Play Store untuk {len(work_items)} seed...")
+        for idx, (s, extra) in enumerate(work_items, 1):
+            if args.resume and s in cached_seeds:
+                suggestions = cached_seeds[s]
+                print(f"\n  Seed [{idx}/{len(work_items)}]: '{s}' -> {len(suggestions)} keyword dari cache")
+            else:
+                print(f"\n  Seed [{idx}/{len(work_items)}]: '{s}'")
+                suggestions = collect_playstore_suggestions(
+                    get_queries(s, extra), hl=args.hl, gl=args.gl, headless=headless
+                )
+                if suggestions:
+                    # 4. Simpan cache bertahap setelah satu seed selesai
+                    seeds_for_cache[s] = list(suggestions)
+                    save_suggestion_cache(cache_file, cache_config, seeds_for_cache)
+                else:
+                    print(f"  [Warning] Seed '{s}' tidak menghasilkan suggestion. Seed ini tidak dicache.")
+                    seeds_for_cache.pop(s, None)
+
+            for kw in suggestions:
+                key = (s, kw)
+                if key not in seen:
+                    seen.add(key)
+                    all_suggestions.append(key)
+
+        print(f"[1/2] Pengumpulan suggestion selesai. Total keyword unik: {len(all_suggestions)}\n")
+
+        print(f"[2/2] Memeriksa hasil di Play Store untuk {len(all_suggestions)} keyword...")
+
+        # 3. Periksa keyword yang belum ada, lalu tulis CSV segera setelah tiap keyword
+        for idx, (s, kw) in enumerate(all_suggestions, 1):
+            key = (s, kw)
+            if key in existing:
+                row = existing[key]
+                print(f"  [{idx}/{len(all_suggestions)}] [{s}] '{kw}' -> {row[3]} relevan / {row[2]} total (dari resume)")
+                continue
+
             tot, rel, rel_apps = check_keyword_competition(kw, hl=args.hl, gl=args.gl)
             apps_str = " | ".join(rel_apps)
-            row = [kw, tot, rel, apps_str]
-
-            append_csv(csv_files["all"], row, CSV_HEADER)
-
-            # Masuk ke hasil_nol jika HASIL RELEVAN == 0
-            if rel == 0:
-                append_csv(csv_files["zero"], row, CSV_HEADER)
-                total_zero += 1
-
-            # Masuk ke hasil_sedikit jika 0 <= HASIL RELEVAN <= max_few
-            if 0 <= rel <= args.max_few:
-                append_csv(csv_files["few"], row, CSV_HEADER)
-                total_few += 1
-
-            existing[kw] = (tot, rel, apps_str)
+            existing[key] = [s, kw, tot, rel, apps_str]
             total_checked += 1
 
-            # Cuplikan singkat di console (1-2 nama app)
+            # Simpan segera supaya progres tidak hilang jika proses berhenti
+            write_csv(csv_file, sort_results(list(existing.values())), CSV_HEADER)
+
             preview_apps = f" | Contoh: {rel_apps[0]}" if rel_apps else " | Tidak ada kompetitor relevan"
-            print(f"  [{idx}/{len(suggestions)}] '{kw}' -> {rel} relevan / {tot} total{preview_apps}")
+            print(f"  [{idx}/{len(all_suggestions)}] [{s}] '{kw}' -> {rel} relevan / {tot} total{preview_apps}")
 
             # Jeda kecil antar pengecekan API
             time.sleep(random.uniform(0.8, 1.6))
+    except KeyboardInterrupt:
+        # Hentikan proses dengan rapi: simpan hasil yang sudah ada, lalu beri petunjuk resume.
+        if existing:
+            try:
+                write_csv(csv_file, sort_results(list(existing.values())), CSV_HEADER)
+            except OSError as e:
+                print(f"\n[Warning] Gagal menyimpan CSV saat berhenti: {e}")
+        print_interrupt_summary(csv_file, cache_file, len(existing), len(seeds_for_cache), total_checked)
+        sys.exit(130)
+
+    rows = sort_results(list(existing.values()))
+    write_csv(csv_file, rows, CSV_HEADER)
+
+    total_zero = sum(1 for r in rows if to_int(r[3]) == 0)
 
     print("\n" + "=" * 60)
     print("Selesai!")
-    print(f"- Total keyword: {len(existing)}")
+    print(f"- Total keyword: {len(rows)}")
+    print(f"- Keyword diperiksa di run ini: {total_checked}")
     print(f"- Keyword dengan 0 kompetitor relevan: {total_zero}")
-    print(f"- Keyword dengan <= {args.max_few} kompetitor relevan: {total_few}")
-    print(f"- File tersimpan di: {csv_files['all']}, {csv_files['few']}, {csv_files['zero']}")
+    print(f"- File tersimpan di: {csv_file} (terurut dari hasil paling sedikit)")
+    print(f"- Cache suggestion: {cache_file}")
+    print("=" * 60)
+
+
+def print_interrupt_summary(
+    csv_file: str, cache_file: str, saved_keywords: int, cached_seeds: int, total_checked: int
+):
+    """Ringkasan singkat dan petunjuk resume saat proses dihentikan (Ctrl+C)."""
+    command = " ".join(sys.argv)
+    if "--resume" not in sys.argv:
+        command += " --resume"
+    print("\n" + "=" * 60)
+    print("Proses dihentikan (Ctrl+C). Progres yang sudah selesai tetap tersimpan:")
+    print(f"- Keyword di CSV: {saved_keywords} ({csv_file})")
+    print(f"- Seed di cache suggestion: {cached_seeds} ({cache_file})")
+    print(f"- Keyword diperiksa di run ini: {total_checked}")
+    print("Lanjutkan tanpa mengulang dengan:")
+    print(f"  {command}")
     print("=" * 60)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        # Pengaman terakhir (mis. Ctrl+C saat inisialisasi awal).
+        print("\nProses dihentikan (Ctrl+C). Jalankan ulang dengan --resume untuk melanjutkan.")
+        sys.exit(130)

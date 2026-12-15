@@ -1,0 +1,10 @@
+# Contoh file keyword untuk ASO-GAP
+# Satu keyword per baris. Baris kosong dan baris berawalan '#' diabaikan.
+
+photo editor
+fitness tracker
+budget planner
+offline music player
+
+# Keyword dengan beberapa kata juga boleh
+zombie survival game
