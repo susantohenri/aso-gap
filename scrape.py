@@ -10,7 +10,7 @@ import string
 import sys
 import tempfile
 import time
-from typing import Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 # Pastikan output terminal di Windows mendukung UTF-8
 if sys.platform.startswith("win"):
@@ -31,6 +31,7 @@ MAX_RETRIES = 2  # Batas percobaan ulang jika dropdown gagal muncul
 CSV_HEADER = ["seed", "keyword", "total_hasil", "hasil_relevan", "daftar_app_relevan"]
 
 CACHE_VERSION = 1  # Versi format file cache suggestion
+CHECKPOINT_VERSION = 1  # Versi format checkpoint seed
 CACHE_DIR = ".aso_cache"  # Folder cache suggestion (relatif ke direktori kerja)
 
 STOP_WORDS = {
@@ -317,29 +318,7 @@ def atomic_write_text(path: str, text: str):
         raise
 
 
-def load_existing_results(filename: str) -> Dict[Tuple[str, str], List]:
-    """Membaca file CSV untuk mendukung resume jika sebelumnya terhenti."""
-    results: Dict[Tuple[str, str], List] = {}
-    if not os.path.exists(filename):
-        return results
-    try:
-        with open(filename, mode="r", encoding="utf-8", newline="") as f:
-            reader = csv.reader(f)
-            next(reader, None)
-            skipped = 0
-            for row in reader:
-                if row and len(row) >= 5 and row[0].strip() and row[1].strip():
-                    results[(row[0].strip(), row[1].strip())] = row[:5]
-                elif row and len(row) == 4 and row[0].strip():
-                    # Format lama (tanpa kolom seed): anggap seed = keyword
-                    results[(row[0].strip(), row[0].strip())] = [row[0].strip()] + row[:4]
-                elif any(cell.strip() for cell in row):
-                    skipped += 1
-            if skipped:
-                print(f"[Warning] {skipped} baris CSV tidak valid di {filename} dilewati.")
-    except Exception as e:
-        print(f"[Warning] Gagal membaca existing CSV: {e}")
-    return results
+
 
 
 def write_csv(filename: str, rows: List[List], header: List[str] = CSV_HEADER):
@@ -349,6 +328,134 @@ def write_csv(filename: str, rows: List[List], header: List[str] = CSV_HEADER):
     writer.writerow(header)
     writer.writerows(rows)
     atomic_write_text(filename, buffer.getvalue())
+
+
+def get_checkpoint_path(cache_config: dict, csv_file: str) -> str:
+    """Nama file checkpoint resume, unik untuk kombinasi konfigurasi dan CSV."""
+    payload = json.dumps(
+        {"config": cache_config, "csv_file": csv_file},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+    return os.path.join(CACHE_DIR, f"checkpoint_{digest}.json")
+
+
+def load_checkpoint(
+    path: str,
+    cache_config: dict,
+    csv_file: str,
+    csv_rows: int,
+    work_fingerprint: str,
+) -> Optional[dict]:
+    """Membuatkan checkpoint resume, atau None bila tidak valid/tidak ada."""
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, mode="r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"[Warning] Checkpoint resume rusak ({path}): {exc}. Diabaikan.")
+        return None
+
+    if not isinstance(data, dict) or data.get("version") != CHECKPOINT_VERSION:
+        print(f"[Warning] Versi checkpoint tidak cocok ({path}). Diabaikan.")
+        return None
+    if data.get("config") != cache_config or data.get("csv_file") != csv_file:
+        print(f"[Warning] Checkpoint dibuat untuk konfigurasi/CSV berbeda ({path}). Diabaikan.")
+        return None
+    if data.get("work_fingerprint") != work_fingerprint:
+        print(f"[Warning] Daftar keyword berubah ({path}); checkpoint diabaikan.")
+        return None
+
+    completed_count = data.get("completed_count")
+    next_seed = data.get("next_seed_index")
+    next_keyword = data.get("next_keyword_index")
+    if (
+        not isinstance(completed_count, int)
+        or not isinstance(next_seed, int)
+        or not isinstance(next_keyword, int)
+    ):
+        print(f"[Warning] Field checkpoint tidak valid ({path}). Diabaikan.")
+        return None
+    if csv_rows < completed_count:
+        print(
+            f"[Warning] CSV punya {csv_rows} baris, checkpoint menyimpan {completed_count}; "
+            f"checkpoint diabaikan (CSV terpotong?)."
+        )
+        return None
+    return data
+
+
+def save_checkpoint(path: str, data: dict) -> bool:
+    """Menyimpan checkpoint resume secara atomik."""
+    payload = dict(data)
+    payload["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    try:
+        atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        return True
+    except OSError as exc:
+        print(f"[Warning] Gagal menyimpan checkpoint resume ke {path}: {exc}")
+        return False
+
+
+def load_existing_rows(filename: str) -> Tuple[List[List], Set[Tuple[str, str]]]:
+    """Membaca CSV dalam urutan file, sekaligus kunci (seed, keyword) yang sudah ada.
+
+    Baris format lama 4 kolom dipertahankan dengan seed = keyword agar tidak hilang.
+    """
+    rows: List[List] = []
+    keys: Set[Tuple[str, str]] = set()
+    if not os.path.exists(filename):
+        return rows, keys
+    try:
+        with open(filename, mode="r", encoding="utf-8", newline="") as f:
+            reader = csv.reader(f)
+            next(reader, None)  # header
+            skipped = 0
+            for row in reader:
+                if not row or not any(cell.strip() for cell in row):
+                    continue
+                if len(row) >= 5 and row[0].strip() and row[1].strip():
+                    key = (row[0].strip(), row[1].strip())
+                    if key not in keys:
+                        rows.append(row[:5])
+                        keys.add(key)
+                elif len(row) == 4 and row[0].strip():
+                    # Format lama (tanpa kolom seed): anggap seed = keyword
+                    key = (row[0].strip(), row[0].strip())
+                    if key not in keys:
+                        rows.append([row[0].strip()] + row[:4])
+                        keys.add(key)
+                else:
+                    skipped += 1
+            if skipped:
+                print(f"[Warning] {skipped} baris CSV tidak valid di {filename} dilewati.")
+    except Exception as exc:
+        print(f"[Warning] Gagal membaca existing CSV: {exc}")
+        return [], set()
+    return rows, keys
+
+
+def find_first_missing_keyword(
+    cached_seeds: Dict[str, List[str]],
+    work_items: List[Tuple[str, str]],
+    existing_keys: Set[Tuple[str, str]],
+) -> Optional[Tuple[int, int]]:
+    """Cari keyword pertama yang belum ada di CSV, mengikuti urutan cache/seed."""
+    for seed_index, (s, _extra) in enumerate(work_items):
+        suggestions = cached_seeds.get(s)
+        if suggestions is None:
+            # Cache hilang untuk seed ini: ambil mulai dari awal, kunci CSV tetap dilewati nanti.
+            return seed_index, 0
+        seen: Set[str] = set()
+        for keyword_index, kw in enumerate(suggestions):
+            if not kw or kw in seen:
+                continue
+            seen.add(kw)
+            if (s, kw) not in existing_keys:
+                return seed_index, keyword_index
+    return None
 
 
 def get_cache_config(hl: str, gl: str, extra: str, source_file: str = "") -> dict:
@@ -509,7 +616,7 @@ def parse_arguments():
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Lanjutkan proses scraping dari CSV dan cache suggestion yang sudah ada tanpa menimpanya."
+        help="Lanjutkan dari titik henti (checkpoint/CSV) dan cache suggestion, tanpa menimpa hasil yang sudah ada."
     )
     parser.add_argument(
         "--headful",
@@ -557,6 +664,14 @@ def main():
             sys.exit(1)
         work_items = [(seed, args.extra)]
 
+    work_fingerprint = hashlib.sha1(
+        json.dumps(
+            [[s, extra] for s, extra in work_items],
+            sort_keys=True,
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
     headless = not args.headful
 
     # Jika mode --test dipilih (hanya keyword pertama)
@@ -573,7 +688,7 @@ def main():
     else:
         print(f"Seed: '{seed}' | Extra: '{args.extra}'")
     print(f"Target: {args.hl}-{args.gl} | Headless: {headless}")
-    print(f"Output: {csv_file} (1 file, diurutkan dari hasil paling sedikit)")
+    print(f"Output: {csv_file} (1 file, disimpan bertahap; diurutkan di akhir run)")
     print(f"Cache suggestion: {get_suggestion_cache_path(args.hl, args.gl, args.extra, args.file)}")
     print("=" * 60)
 
@@ -582,119 +697,274 @@ def main():
     cache_file = get_suggestion_cache_path(args.hl, args.gl, args.extra, args.file)
 
     # 1. Siapkan state resume / fresh start sebelum tahap Playwright
-    existing: Dict[Tuple[str, str], List] = {}
+    existing_rows: List[List] = []
+    existing_keys: Set[Tuple[str, str]] = set()
     cached_seeds: Dict[str, List[str]] = {}
+    checkpoint_path = get_checkpoint_path(cache_config, csv_file)
+    start_seed_index = 0
+    start_keyword_index = 0
+    checkpoint: Optional[dict] = None
+
     if args.resume:
         if os.path.exists(csv_file):
-            existing = load_existing_results(csv_file)
-            if existing:
-                print(f"[Resume] Ditemukan {len(existing)} keyword yang sudah diperiksa di {csv_file}.")
-            else:
-                print(f"[Resume] File {csv_file} ada tetapi tidak berisi hasil valid. Mulai dari kosong.")
+            existing_rows, existing_keys = load_existing_rows(csv_file)
+            print(f"[Resume] Ditemukan {len(existing_rows)} baris hasil valid di {csv_file}.")
         else:
             print(f"[Resume] File {csv_file} belum ada. Mulai dari kosong.")
 
         cached_seeds = load_suggestion_cache(cache_file, cache_config)
         if cached_seeds:
-            print(
-                f"[Resume] Cache suggestion dipakai: {len(cached_seeds)} seed "
-                f"({cache_file})."
-            )
+            print(f"[Resume] Cache suggestion dipakai: {len(cached_seeds)} seed ({cache_file}).")
         else:
             print(f"[Resume] Tidak ada cache suggestion yang cocok ({cache_file}).")
+
+        checkpoint = load_checkpoint(
+            checkpoint_path, cache_config, csv_file, len(existing_rows), work_fingerprint
+        )
+        resumed_from_completed = False
+        if checkpoint and checkpoint.get("completed"):
+            missing = find_first_missing_keyword(cached_seeds, work_items, existing_keys)
+            if missing is None:
+                print(f"[Resume] Semua hasil sudah selesai ({len(existing_rows)} baris). Tidak ada kerja baru.")
+                try:
+                    write_csv(csv_file, sort_results(existing_rows), CSV_HEADER)
+                except OSError as exc:
+                    print(f"[Warning] Gagal menyortir CSV: {exc}")
+                print("=" * 60)
+                print("Selesai!")
+                print(f"- File: {csv_file}")
+                print("=" * 60)
+                return
+            start_seed_index, start_keyword_index = missing
+            # Jangan anggap selesai: ada keyword baru di cache/CSV.
+            checkpoint["completed"] = False
+            checkpoint["next_seed_index"] = start_seed_index
+            checkpoint["next_keyword_index"] = start_keyword_index
+            resumed_from_completed = True
+            print(
+                f"[Resume] Ada hasil baru di cache/CSV; lanjut dari seed "
+                f"{start_seed_index + 1}/{len(work_items)} keyword ke-{start_keyword_index + 1}."
+            )
+        if checkpoint:
+            start_seed_index = int(checkpoint["next_seed_index"])
+            start_keyword_index = int(checkpoint["next_keyword_index"])
+            if not resumed_from_completed:
+                print(
+                    f"[Resume] Checkpoint: lanjut dari seed {start_seed_index + 1}/{len(work_items)} "
+                    f"(keyword ke-{start_keyword_index + 1} pada seed tersebut, atau seed berikutnya "
+                    f"bila keyword terakhir). CSV: {len(existing_rows)} baris."
+                )
+        else:
+            print(
+                "[Resume] Checkpoint valid tidak ditemukan/valid. Mulai dari awal; "
+                "kunci yang sudah ada di CSV akan dilewati "
+                "(suggestion untuk seed tanpa cache bisa diambil ulang)."
+            )
+            start_seed_index = 0
+            start_keyword_index = 0
     else:
         if os.path.exists(csv_file):
-            print(f"[Fresh Start] Memulai pencarian baru (output bersih di {csv_file}).")
+            print(f"[Fresh Start] Memulai pencarian baru; {csv_file} akan ditimpa.")
         if os.path.exists(cache_file):
             print(
                 f"[Fresh Start] Cache suggestion lama tidak dipakai dan akan diganti "
                 f"setelah seed pertama selesai ({cache_file}).\n"
                 f"              Gunakan --resume untuk melanjutkan progres run sebelumnya."
             )
+        # Reset CSV dan checkpoint agar run baru tidak mewarisi progres run lama.
+        if os.path.exists(csv_file):
+            try:
+                os.unlink(csv_file)
+            except OSError as exc:
+                print(f"[Warning] Gagal menghapus CSV lama ({csv_file}): {exc}")
+        save_checkpoint(
+            checkpoint_path,
+            {
+                "version": CHECKPOINT_VERSION,
+                "config": cache_config,
+                "csv_file": csv_file,
+                "next_seed_index": 0,
+                "next_keyword_index": 0,
+                "completed_count": 0,
+                "completed": False,
+                "work_fingerprint": work_fingerprint,
+            },
+        )
 
-    # 2. Kumpulkan suggestion via Playwright untuk setiap seed (pakai cache bila ada)
-    all_suggestions: List[Tuple[str, str]] = []  # (seed, keyword)
-    seen: Set[Tuple[str, str]] = set()
+    # Jika checkpoint sudah menyimpan posisi di akhir daftar seed, finalikan CSV.
+    if start_seed_index >= len(work_items):
+        write_csv(csv_file, sort_results(existing_rows), CSV_HEADER)
+        save_checkpoint(
+            checkpoint_path,
+            {
+                "version": CHECKPOINT_VERSION,
+                "config": cache_config,
+                "csv_file": csv_file,
+                "next_seed_index": len(work_items),
+                "next_keyword_index": 0,
+                "completed_count": len(existing_rows),
+                "completed": True,
+                "work_fingerprint": work_fingerprint,
+            },
+        )
+        print("=" * 60)
+        print("Selesai! Semua seed sudah diproses.")
+        print(f"- File: {csv_file} ({len(existing_rows)} baris, terurut dari hasil paling sedikit)")
+        print("=" * 60)
+        return
+
+    # 2. Proses per seed/keyword, simpan CSV setelah setiap keyword
     seeds_for_cache: Dict[str, List[str]] = dict(cached_seeds)
     total_checked = 0
+    total_seeds = len(work_items)
+    last_next_seed, last_next_keyword = start_seed_index, start_keyword_index
+    last_committed_rows = len(existing_rows)
+
+    def next_position(seed_index: int, keyword_index: int, keyword_count: int) -> Tuple[int, int]:
+        """Posisi berikutnya setelah keyword_index; ke seed berikutnya bila sudah terakhir."""
+        if keyword_index + 1 < keyword_count:
+            return seed_index, keyword_index + 1
+        return min(seed_index + 1, total_seeds), 0
+
+    def checkpoint_payload(next_seed: int, next_keyword: int, completed: bool) -> dict:
+        return {
+            "version": CHECKPOINT_VERSION,
+            "config": cache_config,
+            "csv_file": csv_file,
+            "next_seed_index": next_seed,
+            "next_keyword_index": next_keyword,
+            "completed_count": len(existing_rows),
+            "completed": completed,
+            "work_fingerprint": work_fingerprint,
+        }
+
+    def persist_checkpoint(next_seed: int, next_keyword: int, completed: bool = False) -> None:
+        nonlocal last_next_seed, last_next_keyword, last_committed_rows
+        if save_checkpoint(checkpoint_path, checkpoint_payload(next_seed, next_keyword, completed)):
+            last_next_seed, last_next_keyword = next_seed, next_keyword
+            last_committed_rows = len(existing_rows)
 
     try:
-        print(f"[1/2] Mengumpulkan saran Play Store untuk {len(work_items)} seed...")
-        for idx, (s, extra) in enumerate(work_items, 1):
+        print(f"[1/2] Memproses {total_seeds - start_seed_index} seed mulai dari seed {start_seed_index + 1}...")
+        for seed_index in range(start_seed_index, total_seeds):
+            s, extra = work_items[seed_index]
+            print(f"\n  Seed [{seed_index + 1}/{total_seeds}]: '{s}'")
+
+            keyword_start = start_keyword_index if seed_index == start_seed_index else 0
             if args.resume and s in cached_seeds:
                 suggestions = cached_seeds[s]
-                print(f"\n  Seed [{idx}/{len(work_items)}]: '{s}' -> {len(suggestions)} keyword dari cache")
+                print(f"    Suggestion: {len(suggestions)} keyword dari cache")
             else:
-                print(f"\n  Seed [{idx}/{len(work_items)}]: '{s}'")
-                suggestions = collect_playstore_suggestions(
-                    get_queries(s, extra), hl=args.hl, gl=args.gl, headless=headless
-                )
+                print("    Mengumpulkan suggestion via Playwright...")
+                try:
+                    suggestions = collect_playstore_suggestions(
+                        get_queries(s, extra), hl=args.hl, gl=args.gl, headless=headless
+                    )
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:
+                    print(f"    [Error] Gagal mengumpulkan suggestion untuk '{s}': {exc}")
+                    print(f"    Jalankan --resume untuk melanjutkan dari seed ini.")
+                    sys.exit(1)
                 if suggestions:
-                    # 4. Simpan cache bertahap setelah satu seed selesai
                     seeds_for_cache[s] = list(suggestions)
                     save_suggestion_cache(cache_file, cache_config, seeds_for_cache)
+                    print(f"    Suggestion: {len(suggestions)} keyword (disimpan ke cache)")
                 else:
-                    print(f"  [Warning] Seed '{s}' tidak menghasilkan suggestion. Seed ini tidak dicache.")
+                    print("    [Warning] Seed tidak menghasilkan suggestion. Dudukan ke seed berikutnya.")
                     seeds_for_cache.pop(s, None)
+                    next_seed, next_keyword = next_position(seed_index, -1, 0)
+                    persist_checkpoint(next_seed, next_keyword)
+                    continue
 
+                # Jika checkpoint meminta lanjut di tengah seed tapi cache tidak ada,
+                # mulai dari keyword pertama agar tidak ada keyword yang terlewat.
+                if seed_index == start_seed_index and keyword_start > 0:
+                    print("    [Info] Cache tidak ada untuk seed ini; mulai dari keyword pertama, kunci yang sudah ada dilewati.")
+                    keyword_start = 0
+
+            # Buang duplikat di dalam daftar suggestion, pertahankan urutan.
+            deduped: List[str] = []
+            seen_keywords: Set[str] = set()
             for kw in suggestions:
-                key = (s, kw)
-                if key not in seen:
-                    seen.add(key)
-                    all_suggestions.append(key)
+                if kw and kw not in seen_keywords:
+                    seen_keywords.add(kw)
+                    deduped.append(kw)
+            suggestions = deduped
 
-        print(f"[1/2] Pengumpulan suggestion selesai. Total keyword unik: {len(all_suggestions)}\n")
-
-        print(f"[2/2] Memeriksa hasil di Play Store untuk {len(all_suggestions)} keyword...")
-
-        # 3. Periksa keyword yang belum ada, lalu tulis CSV segera setelah tiap keyword
-        for idx, (s, kw) in enumerate(all_suggestions, 1):
-            key = (s, kw)
-            if key in existing:
-                row = existing[key]
-                print(f"  [{idx}/{len(all_suggestions)}] [{s}] '{kw}' -> {row[3]} relevan / {row[2]} total (dari resume)")
+            if keyword_start >= len(suggestions):
+                # Posisi checkpoint melewati daftar keyword (mis. cache berubah).
+                next_seed, next_keyword = next_position(seed_index, -1, 0)
+                persist_checkpoint(next_seed, next_keyword)
                 continue
 
-            tot, rel, rel_apps = check_keyword_competition(kw, hl=args.hl, gl=args.gl)
-            apps_str = " | ".join(rel_apps)
-            existing[key] = [s, kw, tot, rel, apps_str]
-            total_checked += 1
+            for keyword_index in range(keyword_start, len(suggestions)):
+                kw = suggestions[keyword_index]
+                key = (s, kw)
+                if key in existing_keys:
+                    print(f"    [{keyword_index + 1}/{len(suggestions)}] '{kw}' -> sudah di CSV, dilewati")
+                    next_seed, next_keyword = next_position(seed_index, keyword_index, len(suggestions))
+                    persist_checkpoint(next_seed, next_keyword)
+                    continue
 
-            # Simpan segera supaya progres tidak hilang jika proses berhenti
-            write_csv(csv_file, sort_results(list(existing.values())), CSV_HEADER)
+                print(f"    [{keyword_index + 1}/{len(suggestions)}] Memeriksa '{kw}'... ", end="", flush=True)
+                tot, rel, rel_apps = check_keyword_competition(kw, hl=args.hl, gl=args.gl)
+                row = [s, kw, tot, rel, " | ".join(rel_apps)]
+                existing_rows.append(row)
+                existing_keys.add(key)
+                total_checked += 1
 
-            preview_apps = f" | Contoh: {rel_apps[0]}" if rel_apps else " | Tidak ada kompetitor relevan"
-            print(f"  [{idx}/{len(all_suggestions)}] [{s}] '{kw}' -> {rel} relevan / {tot} total{preview_apps}")
+                # Simpan CSV segera (urutan proses) dan checkpoint setelahnya.
+                write_csv(csv_file, existing_rows, CSV_HEADER)
+                next_seed, next_keyword = next_position(seed_index, keyword_index, len(suggestions))
+                persist_checkpoint(next_seed, next_keyword)
 
-            # Jeda kecil antar pengecekan API
-            time.sleep(random.uniform(0.8, 1.6))
+                preview_apps = f" | Contoh: {rel_apps[0]}" if rel_apps else " | Tidak ada kompetitor relevan"
+                print(f"{rel} relevan / {tot} total{preview_apps}")
+
+                # Jeda kecil antar pengecekan API
+                time.sleep(random.uniform(0.8, 1.6))
+        # end for
+
+        # Selesai: urutkan CSV untuk akhir run dan tandai checkpoint completed.
+        write_csv(csv_file, sort_results(existing_rows), CSV_HEADER)
+        persist_checkpoint(total_seeds, 0, completed=True)
+        total_zero = sum(1 for r in existing_rows if to_int(r[3]) == 0)
+
+        print("\n" + "=" * 60)
+        print("Selesai!")
+        print(f"- Total keyword: {len(existing_rows)}")
+        print(f"- Keyword diperiksa di run ini: {total_checked}")
+        print(f"- Keyword dengan 0 kompetitor relevan: {total_zero}")
+        print(f"- File tersimpan di: {csv_file} (terurut dari hasil paling sedikit)")
+        print(f"- Cache suggestion: {cache_file}")
+        print("=" * 60)
     except KeyboardInterrupt:
-        # Hentikan proses dengan rapi: simpan hasil yang sudah ada, lalu beri petunjuk resume.
-        if existing:
-            try:
-                write_csv(csv_file, sort_results(list(existing.values())), CSV_HEADER)
-            except OSError as e:
-                print(f"\n[Warning] Gagal menyimpan CSV saat berhenti: {e}")
-        print_interrupt_summary(csv_file, cache_file, len(existing), len(seeds_for_cache), total_checked)
+        # CSV dan checkpoint hanya berisi keyword yang sudah selesai/disimpan.
+        print_interrupt_summary(
+            csv_file,
+            cache_file,
+            last_committed_rows,
+            len(seeds_for_cache),
+            total_checked,
+            last_next_seed,
+            last_next_keyword,
+            total_seeds,
+            checkpoint_path,
+        )
         sys.exit(130)
-
-    rows = sort_results(list(existing.values()))
-    write_csv(csv_file, rows, CSV_HEADER)
-
-    total_zero = sum(1 for r in rows if to_int(r[3]) == 0)
-
-    print("\n" + "=" * 60)
-    print("Selesai!")
-    print(f"- Total keyword: {len(rows)}")
-    print(f"- Keyword diperiksa di run ini: {total_checked}")
-    print(f"- Keyword dengan 0 kompetitor relevan: {total_zero}")
-    print(f"- File tersimpan di: {csv_file} (terurut dari hasil paling sedikit)")
-    print(f"- Cache suggestion: {cache_file}")
-    print("=" * 60)
 
 
 def print_interrupt_summary(
-    csv_file: str, cache_file: str, saved_keywords: int, cached_seeds: int, total_checked: int
+    csv_file: str,
+    cache_file: str,
+    saved_keywords: int,
+    cached_seeds: int,
+    total_checked: int,
+    next_seed_index: int,
+    next_keyword_index: int,
+    total_seeds: int,
+    checkpoint_path: str,
 ):
     """Ringkasan singkat dan petunjuk resume saat proses dihentikan (Ctrl+C)."""
     command = " ".join(sys.argv)
@@ -705,7 +975,13 @@ def print_interrupt_summary(
     print(f"- Keyword di CSV: {saved_keywords} ({csv_file})")
     print(f"- Seed di cache suggestion: {cached_seeds} ({cache_file})")
     print(f"- Keyword diperiksa di run ini: {total_checked}")
-    print("Lanjutkan tanpa mengulang dengan:")
+    if total_seeds and next_seed_index < total_seeds:
+        print(
+            f"- Titik lanjut: seed {next_seed_index + 1}/{total_seeds}, "
+            f"keyword ke-{next_keyword_index + 1}"
+        )
+        print(f"- Checkpoint: {checkpoint_path}")
+    print("Lanjutkan dengan --resume (kunci yang sudah ada dilewati):")
     print(f"  {command}")
     print("=" * 60)
 

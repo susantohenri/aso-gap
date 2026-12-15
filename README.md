@@ -7,16 +7,16 @@ Cara kerjanya:
 1. Mengambil *search suggestions* organik langsung dari kolom pencarian Play Store web via Playwright menggunakan teknik ekspansi alfabet (`seed`, `seed a`, `seed b`, ... `seed z`).
 2. Menangkap variasi kata kunci alami pengguna (termasuk permutasi kata / inversi kata seperti *"zombie fortnite 4"* dari query *"fortnite"*).
 3. Memeriksa hasil pencarian Play Store via `google-play-scraper` dan melakukan **analisis relevansi pintar**: memisahkan kompetitor nyata dari aplikasi *filler* algoritma Play Store (seperti Uber/Teams/Paramount+ yang sering disodorkan Google saat hasil asli sedikit).
-4. Menyimpan semua hasil ke **satu file CSV per eksekusi**, diurutkan dari keyword dengan jumlah hasil paling sedikit.
+4. Menyimpan semua hasil ke **satu file CSV per eksekusi**, diurutkan dari keyword dengan jumlah hasil paling sedikit (diurutkan total saat run selesai).
 
 ## Fitur Utama
 
 - **Relevance & True Competition Filter**: Membedakan antara aplikasi yang benar-benar relevan (berdasarkan Title, App ID, dan Snippet) dengan aplikasi *filler* algoritma Play Store.
 - **Daftar Seluruh Kompetitor Relevan**: Semua aplikasi relevan dicatat lengkap (Judul & Package ID) di kolom CSV.
-- **Satu File CSV per Eksekusi**: Semua hasil ada di satu file, terurut dari jumlah hasil relevan paling sedikit (lalu total hasil paling sedikit). Nama file otomatis mengikuti *seed* (`hasil_<seed>.csv`) atau nama file keyword (`hasil_<namafile>.csv`).
+- **Satu File CSV per Eksekusi**: Semua hasil ada di satu file, diurutkan dari jumlah hasil relevan paling sedikit (lalu total hasil paling sedikit) saat run selesai. Nama file otomatis mengikuti *seed* (`hasil_<seed>.csv`) atau nama file keyword (`hasil_<namafile>.csv`).
 - **Mode Banyak Keyword (`--file`)**: Jalankan banyak keyword sekaligus dari file teks (satu keyword per baris). Semua hasilnya masuk ke satu CSV yang sama.
 - **Otomatis Fresh Start & Fitur `--resume`**: Setiap kali menjalankan kata kunci baru, script otomatis mulai bersih (*fresh*). Jika proses terhenti di tengah jalan, cukup tambahkan argumen `--resume` untuk melanjutkan tanpa mengulang pengumpulan suggestion (memakai cache) dan tanpa mengulang pemeriksaan keyword yang sudah tersimpan.
-- **Penyimpanan Bertahap**: Hasil pemeriksaan ditulis ke CSV segera setelah setiap keyword selesai, dan cache suggestion disimpan setelah setiap seed selesai. Penulisan memakai file sementara lalu diganti secara atomik, jadi file tidak setengah tertulis saat proses berhenti mendadak.
+- **Penyimpanan Bertahap**: Hasil pemeriksaan ditulis ke CSV segera setelah setiap keyword selesai (dalam urutan proses), dan checkpoint posisi disimpan di `.aso_cache/` setelah setiap keyword. CSV diurutkan total saat run selesai; selama berjalan baris terakhir = keyword terakhir yang selesai. Penulisan memakai file sementara lalu diganti secara atomik, jadi file tidak setengah tertulis saat proses berhenti mendadak.
 - **Real Play Store Suggestions**: Saran diambil langsung dari antarmuka Play Store web via Playwright secara dinamis.
 - **Target Global & Regional**: Default ke pasar global Play Store (`en-us`), dan mudah diarahkan ke negara/bahasa lain via argumen `--hl` dan `--gl`.
 - **Mode Tes Cepat (`--test`)**: Memverifikasi alur Playwright, scraper, dan filter relevansi dalam hitungan detik untuk 1 query.
@@ -209,16 +209,21 @@ python scrape.py "photo editor" --resume
 python scrape.py --file sample_keywords.txt --resume
 ```
 
+Titik lanjut disimpan di checkpoint `.aso_cache/checkpoint_<hash>.json` yang mengikat konfigurasi, nama CSV, dan daftar keyword. Setelah setiap keyword: CSV ditulis (urutan proses), lalu checkpoint diperbarui ke posisi berikutnya. Saat `--resume`, script membaca checkpoint dan mulai dari seed/keyword setelah keyword terakhir yang tersimpan; kunci yang sudah ada di CSV tetap dilewati. Jadi kalau proses berhenti saat "bawang" belum selesai, `--resume` mulai dari "bawang", bukan mengulang seednya dari awal.
+
 Yang dilewati saat `--resume`:
 
-- **Pengumpulan suggestion** untuk seed yang sudah selesai. Hasilnya dibaca dari cache, jadi browser Playwright tidak dibuka untuk seed itu.
+- **Pengumpulan suggestion** untuk seed yang sudah ada di cache dan sudah melewati titik lanjut. Hasilnya dibaca dari cache, jadi browser Playwright tidak dibuka untuk seed itu.
 - **Pemeriksaan keyword** yang pasangan `(seed, keyword)`-nya sudah ada di CSV.
 
 Yang tetap dikerjakan:
 
-- Seed yang pengumpulan suggestion-nya belum selesai (atau menghasilkan 0 suggestion) dikumpulkan ulang.
-- Keyword yang belum ada di CSV tetap diperiksa, lalu CSV langsung ditulis ulang (terurut) setelah keyword itu selesai.
+- Seed yang pengumpulan suggestion-nya belum selesai (atau tidak ada di cache) dikumpulkan ulang; kalau hasilnya 0 suggestion, seed itu dikesampingkan dan lanjut ke seed berikutnya.
+- Keyword yang belum ada di CSV tetap diperiksa, lalu CSV langsung ditulis ulang (urutan proses) dan checkpoint diperbarui setelah keyword itu selesai.
 - Hasil CSV lama, hasil baru, dan suggestion dari cache digabung tanpa menggandakan pasangan `(seed, keyword)`.
+- Kalau run sudah terlanjur selesai tapi cache dapat keyword baru, keyword tambahan itu tetap diproses.
+
+Kalau checkpoint hilang/rusak, daftar keyword berubah, atau CSV lebih pendek dari checkpoint, script tidak menyimpang: fallback mulai dari awal, tetapi kunci yang sudah ada di CSV tetap dilewati (tidak ada duplikat). Jadi resume tetap aman, hanya bisa melakukan ulang pengambilan suggestion untuk seed awal.
 
 Cache hanya dipakai jika konfigurasinya sama. Konfigurasi yang membedakan cache: `--hl`, `--gl`, `--extra`, jenis sumber seed (seed langsung atau `--file` beserta path file-nya), dan nama seed itu sendiri. Cache dengan konfigurasi berbeda diabaikan dengan pesan peringatan, tidak dipakai diam-diam.
 
@@ -255,9 +260,9 @@ Setiap eksekusi menghasilkan **satu file CSV saja**, berisi semua hasil yang dip
 - Mode `--file`: `hasil_<namafile>.csv` (contoh: `hasil_sample_keywords.csv`).
 - Nama lain bisa dipakai dengan `--prefix`.
 
-Isi CSV sudah **terurut dari yang paling sedikit**: `hasil_relevan` paling kecil lebih dulu, lalu `total_hasil` paling kecil, lalu nama keyword (A-Z). Keyword yang gagal diperiksa diletakkan di akhir.
+**Selama run berjalan**, CSV disimpan dalam **urutan proses**: baris terakhir adalah keyword terakhir yang selesai, sehingga `--resume` bisa mulai tepat setelahnya. **Saat run selesai**, seluruh isi diurutkan dari yang paling sedikit: `hasil_relevan` paling kecil lebih dulu, lalu `total_hasil` paling kecil, lalu nama keyword (A-Z). Keyword yang gagal diperiksa diletakkan di akhir. Jadi file yang dibaca saat run masih berjalan mungkin belum terurut; hasil final selalu terurut.
 
-File CSV ditulis ulang secara atomik setiap kali satu keyword selesai diperiksa. Isinya selalu seluruh hasil yang sudah ada (lama + baru), dengan header dan urutan yang sama. Jadi jika proses berhenti, hasil yang sudah selesai tetap ada di file.
+File CSV ditulis ulang secara atomik setiap kali satu keyword selesai diperiksa. Selama berjalan, isinya seluruh hasil yang sudah ada dalam urutan proses (lama + baru); saat selesai, diurutkan. Jika proses berhenti, hasil yang sudah selesai tetap ada di file dan posisi lanjutnya ada di checkpoint.
 
 Setiap file CSV memiliki 5 kolom:
 1. `seed`: Keyword sumber (berguna saat memakai `--file`).
@@ -281,6 +286,8 @@ Cache suggestion disimpan di folder `.aso_cache/` pada direktori kerja (folder y
 Isi file adalah JSON dengan `version`, `config` (`hl`, `gl`, `extra`, sumber seed), dan `seeds` (daftar suggestion per seed). Cache disimpan setelah setiap seed selesai dikumpulkan, jadi seed yang sudah selesai tidak hilang saat proses berhenti.
 
 File cache yang hilang, kosong, rusak, atau dibuat dengan konfigurasi/versi lain diabaikan dengan pesan peringatan. Hasilnya: tahap suggestion dijalankan ulang, dan proses tetap berjalan. Folder `.aso_cache/` sudah masuk `.gitignore`.
+
+Checkpoint resume disimpan di `.aso_cache/checkpoint_<hash>.json` (berikut dengan nama file CSV dan konfigurasi). Isinya posisi next seed/keyword, jumlah baris CSV, dan sidik jari daftar keyword. Menghapus checkpoint membuat `--resume` fallback ke awal dengan tetap melewati kunci yang sudah ada di CSV.
 
 ## Tips Riset ASO
 
